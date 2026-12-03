@@ -44,6 +44,14 @@ return [
             'after_commit' => false,
         ],
 
+        'codex' => [
+            'driver' => 'database',
+            'table' => 'jobs',
+            'queue' => 'codex',
+            'retry_after' => 3750,
+            'after_commit' => false,
+        ],
+
         'beanstalkd' => [
             'driver' => 'beanstalkd',
             'host' => env('BEANSTALKD_QUEUE_HOST', 'localhost'),

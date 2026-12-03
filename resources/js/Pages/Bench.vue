@@ -8,6 +8,7 @@ import {
     watch,
 } from "vue";
 import {
+    ListTodo,
     PanelLeft,
     LayoutDashboard,
     FolderOpen,
@@ -33,14 +34,32 @@ import {
     MessageSquareText,
     Activity,
 } from "lucide-vue-next";
+import BenchTable from "./BenchTable.vue";
+import Attention from "./Attention.vue";
+import FollowupEditor from "./FollowupEditor.vue";
+import FollowupList from "./FollowupList.vue";
+import CodexDispatch from "./CodexDispatch.vue";
+import DispatchCenter from "./DispatchCenter.vue";
+import TaskDetail from "./TaskDetail.vue";
+import PeriodDigest from "./PeriodDigest.vue";
+import KnowledgeProject from "./KnowledgeProject.vue";
+import { matchesTaskView, selectTasks } from "../taskViews";
+
 const props = defineProps({ bench: Object });
 const db = ref(props.bench),
     panel = ref("today"),
-    filter = ref("focus"),
+    todayView = ref("focus"),
+    listView = ref("all"),
     selected = ref(null),
     mobile = ref(false);
+const followupEdit = ref(null), editMode = ref("remind"), attentionVersion = ref(0), attentionTarget = ref("");
 const nav = [
+    ["attention", "需要我处理", Inbox],
     ["today", "今日工作台", LayoutDashboard],
+    ["followups", "当前跟进", Flag],
+    ["tasks", "任务清单", ListTodo],
+    ["dispatch", "Codex 派发", Terminal],
+    ["reports", "项目简报", CalendarDays],
     ["projects", "所有项目", FolderOpen],
     ["chat", "安排助手", MessagesSquare],
     ["history", "工作记录", History],
@@ -48,14 +67,15 @@ const nav = [
 const statuses = {
     todo: "待办",
     doing: "进行中",
-    review: "待我确认",
+    blocked: "执行受阻",
+    review: "待我验收",
     done: "已完成",
 };
 const tabs = [
-    ["focus", "待推进"],
-    ["review", "待我确认"],
-    ["done", "已完成"],
     ["all", "全部"],
+    ["upcoming", "未来排期"],
+    ["unscheduled", "未排期"],
+    ["done", "已完成"],
 ];
 const dateLabel = computed(() =>
     new Intl.DateTimeFormat("zh-CN", {
@@ -67,33 +87,11 @@ const dateLabel = computed(() =>
 const dayShort = (s) => s?.slice(5).replace("-", "/");
 const project = (id) =>
     db.value.projects.find((p) => p.id === id)?.name || "未分组";
-const inFocus = (t) =>
-    t.status !== "done" &&
-    t.status !== "review" &&
-    ((t.scheduled && t.scheduled <= db.value.today) || t.status === "doing");
 const tasksFor = (id) => db.value.tasks.filter((t) => t.project_id === id);
-const liveTasks = computed(() =>
-    db.value.tasks
-        .filter(
-            (t) =>
-                filter.value === "all" ||
-                (filter.value === "focus"
-                    ? inFocus(t)
-                    : t.status === filter.value),
-        )
-        .sort(
-            (a, b) =>
-                (a.scheduled || "9999").localeCompare(b.scheduled || "9999") ||
-                b.id - a.id,
-        ),
-);
-const todayDone = computed(
-    () =>
-        db.value.tasks.filter(
-            (t) =>
-                t.status === "done" &&
-                t.completed_at?.startsWith(db.value.today),
-        ).length,
+const displayed = computed(() =>
+    panel.value === "today"
+        ? selectTasks(db.value.tasks, todayView.value, db.value.today)
+        : selectTasks(db.value.tasks, listView.value, db.value.today),
 );
 const projectTasks = computed(() => tasksFor(selected.value));
 const busy = ref(false),
@@ -102,9 +100,8 @@ const busy = ref(false),
     notice = ref(""),
     undoItem = ref(null),
     showProject = ref(false),
-    projectName = ref(""),
-    detail = ref(null),
-    dateEdit = ref("");
+    projectName = ref("");
+const projectFiles = new Map();
 const chat = ref(""),
     files = ref([]),
     fileInput = ref(),
@@ -112,25 +109,57 @@ const chat = ref(""),
     drafts = ref({}),
     formRef = ref(),
     chatBottom = ref();
+const projectNotes = computed(() => db.value.notes.filter(note => {
+    if (note.project_id != null) return note.project_id === chatProject.value;
+    const linked = db.value.tasks.filter(task => task.note_id === note.id);
+    return linked.length ? linked.some(task => task.project_id === chatProject.value) : chatProject.value === db.value.projects[0]?.id;
+}));
+watch(chatProject, (id, previous) => {
+    if(previous) projectFiles.set(previous,files.value);
+    files.value=projectFiles.get(id) || [];
+    try { chat.value=localStorage.getItem("bench-draft-"+id) || ""; } catch { chat.value=""; }
+}, {immediate:true, flush:"sync"});
+watch(chat, value=>{
+    if(!chatProject.value)return;
+    try {
+        const key="bench-draft-"+chatProject.value;
+        if(value)localStorage.setItem(key,value);else localStorage.removeItem(key);
+    } catch {}
+}, {flush:"sync"});
 function visit(key, id = null) {
+    if (key !== "reports" && location.search) {
+        const url = new URL(location.href);
+        url.searchParams.delete("period");
+        url.searchParams.delete("date");
+        history.replaceState(history.state, "", url);
+    }
     panel.value = key;
     selected.value = id;
     mobile.value = false;
-    detail.value = null;
     problem.value = "";
     location.hash = key + (id ? "/" + id : "");
 }
 function route() {
     let [key, id] = location.hash.slice(1).split("/");
-    panel.value = nav.some((n) => n[0] === key) ? key : "today";
-    selected.value = id ? Number(id) : null;
+    panel.value = key === "today" && new URLSearchParams(location.search).has("period")
+        ? "reports" : nav.some((n) => n[0] === key) ? key : "attention";
+    selected.value = ["projects", "tasks", "dispatch"].includes(key) && id ? Number(id) : null;
+    attentionTarget.value = key === "attention" && id ? decodeURIComponent(id) : "";
     mobile.value = false;
-    detail.value = null;
+    window.scrollTo(0, 0);
 }
+let benchTag="", refreshSequence=0;
 async function refresh() {
-    const res = await fetch("/", { headers: { Accept: "application/json" } });
+    const sequence=++refreshSequence;
+    const headers={Accept:"application/json"};
+    if(benchTag)headers["If-None-Match"]=benchTag;
+    const res=await fetch("/",{headers,cache:"no-store"});
+    if(res.status===304)return;
     if (!res.ok) throw Error("无法刷新工作台。");
-    db.value = await res.json();
+    const data=await res.json();
+    if(sequence!==refreshSequence)return;
+    benchTag=res.headers.get("ETag") || "";
+    db.value=data;
     if (!chatProject.value) chatProject.value = db.value.projects[0]?.id;
 }
 let timer;
@@ -190,6 +219,7 @@ async function act(fn) {
     try {
         await fn();
         await refresh();
+        attentionVersion.value++;
     } catch (e) {
         problem.value = e.message;
     } finally {
@@ -204,7 +234,6 @@ function update(t, values) {
         });
         undoItem.value = { id: t.id, revision: t.revision + 1 };
         notice.value = "任务已更新";
-        detail.value = null;
     });
 }
 function undo() {
@@ -274,13 +303,13 @@ function addProject() {
         visit("projects", p.id);
     });
 }
-async function sync() {
+async function sync(local = false) {
     if (syncing.value) return;
     syncing.value = true;
     problem.value = "";
     try {
-        const data = await request("/sync");
-        notice.value = "已同步 " + data.count + " 项 Codex 工作";
+        const data = await request(local ? "/knowledge/sync" : "/sync");
+        notice.value = local ? "已读取 " + data.projects + " 个本地项目，更新 " + data.changed + " 个" : "已同步 " + data.count + " 项 Codex 工作";
     } catch (e) {
         problem.value = e.message;
     } finally {
@@ -288,46 +317,54 @@ async function sync() {
         syncing.value = false;
     }
 }
-function openTask(t) {
-    detail.value = t.id;
-    dateEdit.value = t.scheduled || db.value.today;
+function openTask(task) {
+    visit("tasks", task.id);
 }
-const activeTask = computed(() =>
-    db.value.tasks.find((t) => t.id === detail.value),
+const activeTask = computed(() => db.value.tasks.find(task => task.id === selected.value));
+const todayViews = [
+    ["focus", "待推进", Flag, "green"],
+    ["doing", "进行中", Clock3, "amber"],
+    ["review", "待我确认", Inbox, "lilac"],
+    ["todayDone", "今日完成", Check, "blue"],
+];
+const stats = computed(() =>
+    todayViews.map(([key, label, icon, color]) => ({
+        key,
+        label,
+        icon,
+        color,
+        count: db.value.tasks.filter((task) =>
+            matchesTaskView(task, key, db.value.today),
+        ).length,
+    })),
 );
-const stats = computed(() => [
-    ["待推进", db.value.tasks.filter(inFocus).length, Flag, "green"],
-    [
-        "进行中",
-        db.value.tasks.filter((t) => t.status === "doing").length,
-        Clock3,
-        "amber",
-    ],
-    [
-        "待我确认",
-        db.value.tasks.filter((t) => t.status === "review").length,
-        Inbox,
-        "lilac",
-    ],
-    ["今日完成", todayDone.value, Check, "blue"],
-]);
-function jumpStat(i) {
-    filter.value = ["focus", "doing", "review", "done"][i];
-    if (i === 3) filter.value = "todayDone";
+const knowledgeByProject = computed(() => new Map((db.value.knowledge || []).map(k => [k.project_id, k])));
+const followupCount = computed(() => (db.value.knowledge || []).filter(k => k.available).reduce((sum,k) => sum + k.count, 0));
+function editFollowup(row, mode = "remind") {
+    if (mode === "arrange" && row.task_id) { showTask(row.task_id); return; }
+    followupEdit.value = row;
+    editMode.value = mode;
 }
-const displayed = computed(() =>
-    filter.value === "todayDone"
-        ? db.value.tasks.filter(
-              (t) =>
-                  t.status === "done" &&
-                  t.completed_at?.startsWith(db.value.today),
-          )
-        : liveTasks.value,
-);
+async function showTask(id) {
+    await refresh();
+    const t = db.value.tasks.find(t=>t.id===id);
+    if (t) openTask(t);
+    attentionVersion.value++;
+}
+const taskRows = computed(() => (panel.value === "projects" ? projectTasks.value : displayed.value).map(t => ({
+    ...t, project:project(t.project_id), state:statuses[t.status],
+})));
+const projectRows = computed(() => db.value.projects.map(p => ({
+    ...p, summary:knowledgeByProject.value.get(p.id)?.summary || recentFor(p.id)?.label || "暂无记录",
+    count:knowledgeByProject.value.get(p.id)?.count || 0, tasks:tasksFor(p.id).length,
+})));
+const historyRows = computed(() => db.value.events.map(e => ({
+    ...e, project:project(e.project_id), sourceName:e.source === "codex" ? "Codex" : "工作台",
+})));
+const todayHeading = computed(() => todayViews.find(([key]) => key === todayView.value)[1]);
 const recentFor = (id) => db.value.events.find((e) => e.project_id === id);
 function keydown(e) {
     if (e.key === "Escape") {
-        detail.value = null;
         showProject.value = false;
         mobile.value = false;
     }
@@ -376,7 +413,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                     </button>
                 </div>
                 <button
-                    v-for="p in db.projects"
+                    v-for="p in db.projects.slice(0, 5)"
                     :key="p.id"
                     @click="visit('projects', p.id)"
                 >
@@ -384,25 +421,13 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                 </button>
             </div>
             <div class="connection">
-                <div class="connecttitle">
-                    <Terminal :size="15" /> Codex Cloud
-                </div>
-                <small>{{
-                    db.syncError
-                        ? "上次同步失败"
-                        : db.syncAt
-                          ? "最近同步 " +
-                            new Date(db.syncAt).toLocaleTimeString("zh-CN", {
-                                hour: "2-digit",
-                                minute: "2-digit",
-                            })
-                          : "尚未同步"
-                }}</small
-                ><button @click="sync" :disabled="syncing">
-                    <RefreshCw :size="13" :class="{ spin: syncing }" />{{
-                        syncing ? "正在同步…" : "同步项目进展"
-                    }}
-                </button>
+                <div class="connecttitle"><FolderOpen :size="15" /> 本地知识库</div>
+                <small>{{ db.knowledgeError || (db.knowledgeSyncAt ? "上次同步 " + new Date(db.knowledgeSyncAt).toLocaleString("zh-CN", {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "尚未同步") }}</small>
+                <small>每小时自动同步</small><button @click="sync(true)" :disabled="syncing"><RefreshCw :size="13" />{{ syncing ? "正在同步…" : "立即同步本地项目" }}</button>
+                <details class="cloudsync"><summary>Codex Cloud</summary>
+                    <small>{{ db.syncError || (db.syncAt ? "上次同步 " + new Date(db.syncAt).toLocaleString("zh-CN") : "尚未同步") }}</small>
+                    <button @click="sync(false)" :disabled="syncing">同步云端项目</button>
+                </details>
             </div>
         </aside>
         <main>
@@ -445,144 +470,46 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                         <X :size="14" />
                     </button>
                 </div>
-                <template v-if="panel === 'today'">
+                <template v-if="selected !== null && (panel === 'tasks' || panel === 'dispatch')">
+                    <TaskDetail v-if="activeTask && panel === 'tasks'" :key="activeTask.id" :task="activeTask"
+                        :project="project(activeTask.project_id)" :statuses="statuses" :busy="busy"
+                        :note="db.notes.find(n => n.id === activeTask.note_id)" @save="values => update(activeTask, values)" />
+                    <CodexDispatch v-else-if="activeTask" :key="activeTask.id" :task="activeTask"
+                        :project="project(activeTask.project_id)" :request="request" @changed="refresh" />
+                    <section v-else class="card page-block"><h1>找不到这项任务</h1>
+                        <a class="textbtn" href="#tasks">返回任务清单</a></section>
+                </template>
+                <DispatchCenter v-if="panel === 'dispatch' && selected === null" :tasks="db.tasks" :projects="db.projects" :request="request" />
+                <Attention v-if="panel==='attention'" :projects="db.projects" :request="request" :target="attentionTarget" :today="db.today" :version="attentionVersion" @task="showTask" @followup="editFollowup" />
+                <template v-if="panel === 'followups'">
+                    <div class="titlebar"><h1>当前跟进</h1></div>
+                    <FollowupList :projects="db.projects" :version="(db.knowledgeSyncAt || '') + attentionVersion" :request="request" @arrange="row=>editFollowup(row,'arrange')" @remind="editFollowup" />
+                </template>
+                <template v-if="panel === 'reports'">
+                    <div class="titlebar"><h1>项目简报</h1></div>
+                    <PeriodDigest @task="showTask" :today="db.today" :projects="db.projects" :version="(db.knowledgeSyncAt || '') + '-' + (db.events[0]?.id || '')" @project="visit('projects', Number($event))" />
+                </template>
+                <div v-if="panel === 'today' || panel === 'tasks'" v-show="selected === null">
                     <div class="titlebar">
-                        <div>
-                            <div class="date">
-                                <CalendarDays :size="14" />{{ dateLabel }}
-                            </div>
-                            <h1>今日工作台</h1>
-                        </div>
-                        <button
-                            class="primary"
-                            @click="
-                                visit('chat');
-                                nextTick(() => formRef?.focus());
-                            "
-                        >
-                            <Plus :size="16" />安排工作
+                        <div><div v-if="panel === 'today'" class="date"><CalendarDays :size="14" />{{ dateLabel }}</div>
+                            <h1>{{ panel === 'today' ? '今日工作台' : '任务清单' }}</h1></div>
+                        <button class="primary" @click="visit('chat'); nextTick(() => formRef?.focus())"><Plus :size="16" />安排工作</button>
+                    </div>
+                    <div v-if="panel === 'today'" class="stats">
+                        <button v-for="stat in stats" :key="stat.key" :aria-pressed="todayView === stat.key" @click="todayView = stat.key">
+                            <span class="statline"><span class="statIcon" :class="stat.color"><component :is="stat.icon" :size="16" /></span>{{stat.label}}</span>
+                            <strong>{{stat.count}}</strong>
                         </button>
                     </div>
-                    <div class="stats">
-                        <button
-                            v-for="([label, value, Icon, color], i) in stats"
-                            :key="label"
-                            @click="jumpStat(i)"
-                        >
-                            <span class="statline"
-                                ><span class="statIcon" :class="color"
-                                    ><component :is="Icon" :size="16" /></span
-                                >{{ label }}</span
-                            ><strong>{{ value }}</strong>
-                        </button>
-                    </div>
-                    <div class="columns">
-                        <section class="card queue">
-                            <div class="cardhead">
-                                <h2>任务清单</h2>
-                                <CalendarDays :size="17" />
-                            </div>
-                            <div class="tabs">
-                                <button
-                                    v-for="[key, label] in tabs"
-                                    :key="key"
-                                    :class="{ active: key === filter }"
-                                    @click="filter = key"
-                                >
-                                    {{ label }}</button
-                                ><span
-                                    v-if="
-                                        filter === 'doing' ||
-                                        filter === 'todayDone'
-                                    "
-                                    class="selectedtag"
-                                    >{{
-                                        filter === "doing"
-                                            ? "进行中"
-                                            : "今日完成"
-                                    }}</span
-                                >
-                            </div>
-                            <div v-if="displayed.length">
-                                <button
-                                    v-for="t in displayed"
-                                    :key="t.id"
-                                    class="taskrow"
-                                    @click="openTask(t)"
-                                >
-                                    <span class="taskicon" :class="t.status"
-                                        ><Check
-                                            v-if="t.status === 'done'"
-                                            :size="12" /><span
-                                            v-else-if="t.status === 'doing'"
-                                        ></span></span
-                                    ><span class="tasktext"
-                                        ><b>{{ t.title }}</b
-                                        ><small
-                                            >{{ project(t.project_id) }}
-                                            <span v-if="t.scheduled">
-                                                ·
-                                                {{
-                                                    dayShort(t.scheduled)
-                                                }}</span
-                                            ></small
-                                        ></span
-                                    ><span class="badge" :class="t.status">{{
-                                        statuses[t.status]
-                                    }}</span
-                                    ><ChevronRight :size="14" />
-                                </button>
-                            </div>
-                            <div v-else class="empty">
-                                <Check :size="22" /><b>这一栏已经清空</b
-                                ><small>可以从安排助手添加新的工作。</small>
-                            </div>
-                            <button
-                                class="addline"
-                                @click="
-                                    visit('chat');
-                                    nextTick(() => formRef?.focus());
-                                "
-                            >
-                                <Plus :size="15" />添加任务
-                            </button>
-                        </section>
-                        <section class="card projectsCard">
-                            <div class="cardhead">
-                                <h2>项目进展</h2>
-                                <button
-                                    class="icon"
-                                    title="查看所有项目"
-                                    @click="visit('projects')"
-                                >
-                                    <ArrowUpRight :size="17" />
-                                </button>
-                            </div>
-                            <button
-                                v-for="p in db.projects.slice(0, 4)"
-                                :key="p.id"
-                                class="projectrow"
-                                @click="visit('projects', p.id)"
-                            >
-                                <span class="folder"
-                                    ><FolderOpen :size="18"
-                                /></span>
-                                <div>
-                                    <b>{{ p.name }}</b
-                                    ><small>{{
-                                        recentFor(p.id)?.label || "暂无工作记录"
-                                    }}</small>
-                                </div>
-                                <ChevronRight :size="14" /></button
-                            ><button
-                                class="addline"
-                                @click="showProject = true"
-                            >
-                                <Plus :size="15" />新建项目
-                            </button>
-                        </section>
-                    </div></template
-                >
+                    <section class="card queue">
+                        <div v-if="panel === 'today'" class="cardhead"><h2>{{todayHeading}}</h2><button class="textbtn" @click="visit('followups')">当前跟进 · {{followupCount}} 项 <ArrowRight :size="14"/></button></div>
+                        <div v-else class="tabs"><button v-for="[key,label] in tabs" :key="key" :class="{active:key===listView}" :aria-pressed="key===listView" @click="listView=key">{{label}}</button><button @click="visit('followups')">知识库待办 ↗</button></div>
+                        <BenchTable :key="panel + ':' + (panel==='today'?todayView:listView)" :rows="taskRows" :columns="[['title','任务'],['project','项目'],['scheduled','计划日期'],['state','状态']]" initial-sort="scheduled" search-label="搜索任务、项目或状态">
+                            <template #title="{row}"><button class="row-link" @click="openTask(row)">{{row.title}}</button></template>
+                            <template #scheduled="{row}">{{row.scheduled || '未排期'}}</template>
+                        </BenchTable>
+                    </section>
+                </div>
                 <template v-if="panel === 'projects'">
                     <div class="titlebar">
                         <div>
@@ -601,112 +528,26 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                             <Plus :size="16" />新建项目
                         </button>
                     </div>
-                    <div v-if="!selected" class="projectgrid">
-                        <button
-                            class="card overview"
-                            v-for="p in db.projects"
-                            :key="p.id"
-                            @click="visit('projects', p.id)"
-                        >
-                            <span class="folder"
-                                ><FolderOpen :size="22"
-                            /></span>
-                            <h2>{{ p.name }}</h2>
-                            <p>
-                                {{ recentFor(p.id)?.label || "暂无工作记录" }}
-                            </p>
-                            <small
-                                >{{
-                                    tasksFor(p.id).filter(
-                                        (t) => t.status === "done",
-                                    ).length
-                                }}
-                                / {{ tasksFor(p.id).length }} 项已完成</small
-                            ><progress
-                                :value="
-                                    tasksFor(p.id).filter(
-                                        (t) => t.status === 'done',
-                                    ).length
-                                "
-                                :max="tasksFor(p.id).length || 1"
-                            ></progress>
-                        </button>
-                    </div>
-                    <section v-else class="card">
-                        <div class="cardhead">
-                            <h2>项目任务</h2>
-                            <button
-                                class="textbtn"
-                                @click="
-                                    chatProject = selected;
-                                    visit('chat');
-                                "
-                            >
-                                安排新工作 <ArrowRight :size="14" />
-                            </button>
-                        </div>
-                        <button
-                            class="taskrow"
-                            v-for="t in projectTasks"
-                            :key="t.id"
-                            @click="openTask(t)"
-                        >
-                            <span class="tasktext"
-                                ><b>{{ t.title }}</b
-                                ><small
-                                    >{{
-                                        t.codex_id ? "Codex Cloud" : "个人安排"
-                                    }}
-                                    · {{ t.scheduled || "未排期" }}</small
-                                ></span
-                            ><span class="badge" :class="t.status">{{
-                                statuses[t.status]
-                            }}</span
-                            ><ChevronRight :size="14" />
-                        </button>
-                        <div class="empty" v-if="!projectTasks.length">
-                            这个项目还没有任务
-                        </div>
-                    </section></template
-                >
-                <template v-if="panel === 'history'"
-                    ><div class="titlebar"><h1>工作记录</h1></div>
-                    <section class="card">
-                        <div class="cardhead">
-                            <h2>最近动态</h2>
-                            <Activity :size="17" />
-                        </div>
-                        <div v-for="e in db.events" :key="e.id" class="event">
-                            <span class="folder"
-                                ><component
-                                    :is="
-                                        e.source === 'codex'
-                                            ? Terminal
-                                            : History
-                                    "
-                                    :size="16"
-                            /></span>
-                            <div>
-                                <b>{{ e.label }}</b
-                                ><small
-                                    >{{ project(e.project_id) }} ·
-                                    {{ e.created_at.slice(0, 16) }} ·
-                                    {{
-                                        e.source === "codex"
-                                            ? "Codex"
-                                            : "工作台"
-                                    }}</small
-                                >
-                            </div>
-                        </div>
-                        <div class="empty" v-if="!db.events.length">
-                            暂无工作记录
-                        </div>
-                    </section></template
-                >
+                    <section v-if="!selected" class="card"><BenchTable :rows="projectRows" :columns="[['name','项目'],['summary','最近进展'],['count','当前跟进'],['tasks','任务数']]" search-label="搜索项目或进展">
+                        <template #name="{row}"><button class="row-link" @click="visit('projects',row.id)">{{row.name}}</button></template>
+                        <template #summary="{row}"><details class="row-details"><summary>{{row.summary}}</summary><p>{{row.summary}}</p></details></template>
+                    </BenchTable></section>
+                    <template v-else>
+                        <KnowledgeProject v-if="knowledgeByProject.has(selected)" :id="selected" :version="db.knowledgeSyncAt" />
+                        <template v-if="knowledgeByProject.get(selected)?.count"><h2 class="list-subtitle">当前跟进</h2><FollowupList :key="selected" :project-id="selected" :projects="db.projects" :version="(db.knowledgeSyncAt || '') + attentionVersion" :request="request" @arrange="row=>editFollowup(row,'arrange')" @remind="editFollowup" /></template>
+                        <section class="card"><div class="cardhead"><h2>工作台任务</h2><button class="textbtn" @click="chatProject=selected;visit('chat')">安排新工作</button></div>
+                            <BenchTable :rows="taskRows" :columns="[['title','任务'],['scheduled','计划日期'],['state','状态']]" search-label="搜索项目任务"><template #title="{row}"><button class="row-link" @click="openTask(row)">{{row.title}}</button></template></BenchTable>
+                        </section>
+                    </template>
+                </template>
+                <template v-if="panel === 'history'">
+                    <div class="titlebar"><h1>工作记录</h1></div><section class="card">
+                        <BenchTable :rows="historyRows" :columns="[['created_at','日期'],['project','项目'],['label','记录'],['sourceName','来源']]" initial-sort="created_at" descending search-label="搜索近期工作记录" />
+                    </section>
+                </template>
                 <template v-if="panel === 'chat'"
                     ><div class="titlebar"><h1>安排助手</h1></div>
-                    <div v-if="!db.notes.length" class="chatintro">
+                    <div v-if="!projectNotes.length" class="chatintro">
                         <span class="agenticon"
                             ><MessagesSquare :size="22"
                         /></span>
@@ -715,7 +556,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                     </div>
                     <article
                         class="conversation"
-                        v-for="n in db.notes"
+                        v-for="n in projectNotes"
                         :key="n.id"
                     >
                         <div class="userbubble">
@@ -786,13 +627,15 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                             class="confirmed"
                         >
                             <Check :size="15" />已加入任务清单
+                            <button v-for="t in db.tasks.filter(t => t.note_id === n.id)" :key="t.id"
+                                type="button" class="textbtn" @click="openTask(t)">打开任务 · {{t.title}}</button>
                         </div>
                     </article>
                     <div ref="chatBottom"></div
                 ></template>
                 <section
                     class="composerSection"
-                    v-if="panel === 'chat' || panel === 'today'"
+                    v-if="panel === 'chat'"
                 >
                     <div v-if="panel === 'today'" class="sectionname">
                         <MessageSquareText :size="18" />
@@ -807,7 +650,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                         <textarea
                             aria-label="工作安排消息"
                             ref="formRef"
-                            v-model="chat"
+                            v-model="chat" :disabled="busy"
                             @paste="paste"
                             @keydown.ctrl.enter.prevent="send"
                             @keydown.meta.enter.prevent="send"
@@ -818,7 +661,7 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                             <button
                                 type="button"
                                 v-for="(f, i) in files"
-                                @click="files.splice(i, 1)"
+                                :disabled="busy" @click="files.splice(i, 1)"
                                 :key="i"
                             >
                                 <Paperclip :size="13" />{{ f.name
@@ -840,12 +683,12 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                                 class="icon"
                                 title="上传附件"
                                 aria-label="上传附件"
-                                @click="fileInput.click()"
+                                :disabled="busy" @click="fileInput.click()"
                             >
                                 <Paperclip :size="18" /></button
                             ><select
                                 aria-label="安排到项目"
-                                v-model="chatProject"
+                                v-model="chatProject" :disabled="busy"
                             >
                                 <option
                                     v-for="p in db.projects"
@@ -873,31 +716,11 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                 </section>
             </div>
         </main>
-        <div
-            v-if="showProject || activeTask"
-            class="overlay"
-            @click.self="
-                showProject = false;
-                detail = null;
-            "
-        >
-            <section
-                class="modal"
-                role="dialog"
-                aria-modal="true"
-                :aria-label="showProject ? '新建项目' : '任务详情'"
-            >
-                <button
-                    class="icon close"
-                    aria-label="关闭"
-                    @click="
-                        showProject = false;
-                        detail = null;
-                    "
-                >
-                    <X :size="18" />
-                </button>
-                <form v-if="showProject" @submit.prevent="addProject">
+        <FollowupEditor v-if="followupEdit" :row="followupEdit" :mode="editMode" :notifications-enabled="db.notificationsEnabled" @settings="followupEdit=null; visit('attention','settings')" :project="project(followupEdit.project_id)" :request="request" @close="followupEdit=null" @saved="attentionVersion++" @task="showTask" />
+        <div v-if="showProject" class="overlay" @click.self="showProject = false">
+            <section class="modal" role="dialog" aria-modal="true" aria-label="新建项目">
+                <button class="icon close" aria-label="关闭" @click="showProject = false"><X :size="18" /></button>
+                <form @submit.prevent="addProject">
                     <h2>新建项目</h2>
                     <label
                         >项目名称<input
@@ -908,71 +731,6 @@ onBeforeUnmount(() => window.removeEventListener("keydown", keydown));
                             autofocus /></label
                     ><button class="primary" :disabled="busy">创建项目</button>
                 </form>
-                <template v-else
-                    ><small class="date">{{
-                        project(activeTask.project_id)
-                    }}</small>
-                    <h2>{{ activeTask.title }}</h2>
-                    <span class="badge" :class="activeTask.status">{{
-                        statuses[activeTask.status]
-                    }}</span>
-                    <p>{{ activeTask.criteria || "尚未填写完成条件" }}</p>
-                    <p v-if="activeTask.codex_id">
-                        Codex · {{ activeTask.codex_status }} ·
-                        {{ activeTask.codex_updated }}
-                    </p>
-                    <label
-                        >计划日期<input type="date" v-model="dateEdit" /></label
-                    ><button
-                        class="textbtn"
-                        :disabled="
-                            busy ||
-                            !dateEdit ||
-                            dateEdit === activeTask.scheduled
-                        "
-                        @click="update(activeTask, { scheduled: dateEdit })"
-                    >
-                        保存日期
-                    </button>
-                    <div v-if="activeTask.note_id" class="source">
-                        <strong>安排来源</strong>
-                        <p>
-                            {{
-                                db.notes.find(
-                                    (n) => n.id === activeTask.note_id,
-                                )?.body
-                            }}
-                        </p>
-                        <a
-                            v-for="f in db.notes.find(
-                                (n) => n.id === activeTask.note_id,
-                            )?.files"
-                            :key="f.url"
-                            :href="f.url"
-                            ><Paperclip :size="13" />{{ f.name }}</a
-                        >
-                    </div>
-                    <div class="actions">
-                        <button
-                            v-for="[key, label] in Object.entries(
-                                statuses,
-                            ).filter(([key]) => key !== activeTask.status)"
-                            :key="key"
-                            class="secondary"
-                            :disabled="busy"
-                            @click="update(activeTask, { status: key })"
-                        >
-                            {{
-                                {
-                                    doing: "开始处理",
-                                    done: "标记完成",
-                                    todo: "移回待办",
-                                    review: "提交确认",
-                                }[key]
-                            }}
-                        </button>
-                    </div></template
-                >
             </section>
         </div>
     </div>

@@ -1,6 +1,9 @@
 <?php
 
+$desktopCodex = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
+
 return [
+    'reminders' => ['binary' => env('BENCH_NOTIFICATION_BIN', (getenv('HOME') ?: '').'/Applications/我的工作台.app/Contents/MacOS/Workbench')],
 
     /*
     |--------------------------------------------------------------------------
@@ -33,6 +36,17 @@ return [
             'bot_user_oauth_token' => env('SLACK_BOT_USER_OAUTH_TOKEN'),
             'channel' => env('SLACK_BOT_USER_DEFAULT_CHANNEL'),
         ],
+    ],
+
+    'codex' => [
+        'model' => env('BENCH_CODEX_MODEL'),
+        'binary' => env('BENCH_CODEX_BIN', is_executable($desktopCodex) ? $desktopCodex : 'codex'),
+        'roots' => explode(',', env('BENCH_CODEX_ROOTS', implode(',', array_map(
+            fn (string $name): string => getenv('HOME').'/'.$name, ['Projects', 'Code', 'Documents']
+        )))),
+    ],
+    'knowledge' => [
+        'root' => env('BENCH_KNOWLEDGE_ROOT', (getenv('HOME') ?: '').'/knowledge'),
     ],
 
     'planner' => [
