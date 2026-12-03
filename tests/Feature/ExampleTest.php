@@ -10,6 +10,11 @@ class ExampleTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_desktop_launcher_can_identify_the_local_service(): void
+    {
+        $this->get('/desktop/ready')->assertNoContent()->assertHeader('X-My-Bench', 'desktop');
+    }
+
     /**
      * A basic test example.
      */

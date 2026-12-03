@@ -18,6 +18,21 @@ class BenchController extends Controller
 {
     public function index(Request $request): JsonResponse|Response
     {
+        $version = null;
+        if ($request->expectsJson()) {
+            // Skip serializing project history on unchanged background polls.
+            $stamp = [
+                today()->toDateString(), DB::table('projects')->max('id'),
+                DB::table('tasks')->selectRaw('count(*) as n, max(id) as last_id, sum(revision) as revisions, max(updated_at) as last_change')->first(),
+                DB::table('notes')->max('id'), DB::table('events')->max('id'),
+                Cache::many(['knowledge-last-sync', 'knowledge-error', 'codex-last-sync', 'codex-error']),
+                (bool) config('services.planner.key'), DB::table('notification_settings')->where('id', 1)->value('enabled'),
+            ];
+            $version = hash('sha256', json_encode($stamp, JSON_THROW_ON_ERROR));
+            if (in_array('"'.$version.'"', $request->getETags(), true)) {
+                return response()->json(null, 304)->setEtag($version);
+            }
+        }
         $notes = DB::table('notes')->orderBy('id')->get()->map(function ($note) {
             $files = json_decode($note->files, true);
             $note->files = array_map(fn ($file, $index) => ['name' => $file['name'], 'url' => "/messages/{$note->id}/files/{$index}"], $files, array_keys($files));
@@ -29,7 +44,17 @@ class BenchController extends Controller
             'tasks' => DB::table('tasks')->orderBy('id')->get(), 'events' => DB::table('events')->orderByDesc('created_at')->orderByDesc('id')->limit(200)->get(),
             'notes' => $notes, 'syncAt' => Cache::get('codex-last-sync'), 'syncError' => Cache::get('codex-error'), 'hasModel' => (bool) config('services.planner.key')];
 
-        return $request->expectsJson() ? response()->json($data) : Inertia::render('Bench', ['bench' => $data]);
+        $data['notificationsEnabled'] = (bool) DB::table('notification_settings')->where('id', 1)->value('enabled');
+        $data['knowledgeSyncAt'] = Cache::get('knowledge-last-sync');
+        $data['knowledgeError'] = Cache::get('knowledge-error');
+        $data['knowledge'] = DB::table('knowledge_projects')->get()->map(function ($project) {
+            $items = json_decode($project->followups, true, flags: JSON_THROW_ON_ERROR);
+
+            return ['project_id' => $project->project_id, 'summary' => $project->summary, 'available' => (bool) $project->available,
+                'count' => count($items), 'next' => $items[0] ?? null];
+        });
+
+        return $request->expectsJson() ? response()->json($data)->setEtag($version) : Inertia::render('Bench', ['bench' => $data]);
     }
 
     public function project(Request $request): JsonResponse
@@ -108,7 +133,7 @@ class BenchController extends Controller
             $rev = $current->revision + 1;
             $updated = DB::table('tasks')->where('id', $id)->where('revision', $data['revision'])->update([...$values, 'revision' => $rev, 'updated_at' => now()]);
             abort_unless($updated, 409, '任务已更新，请刷新后重试。');
-            $labels = ['todo' => '待办', 'doing' => '进行中', 'review' => '待我确认', 'done' => '已完成'];
+            $labels = ['todo' => '待办', 'doing' => '进行中', 'blocked' => '执行受阻', 'review' => '待我确认', 'done' => '已完成'];
             $label = isset($values['status']) ? $labels[$values['status']] : '改期至 '.$values['scheduled'];
             $this->event($current->project_id, $id, $current->title.' · '.$label, json_encode(['status' => $current->status, 'scheduled' => $current->scheduled, 'completed_at' => $current->completed_at]), $rev);
         }, 3);
